@@ -1,15 +1,17 @@
 when not defined(nimdoc):
-  when not defined(gcArc) and not defined(gcOrc):
-    {.error: "Using --mm:arc or --mm:orc is required by Mummy.".}
+  when not defined(gcArc) and not defined(gcOrc) and not defined(gcAtomicArc):
+    {.error: "Using --mm:arc, --mm:orc or --mm:atomicArc is required by Mummy.".}
 
 when not compileOption("threads"):
   {.error: "Using --threads:on is required by Mummy.".}
 
 import mummy/common, mummy/internal, std/atomics, std/base64,
     std/cpuinfo, std/deques, std/hashes, std/nativesockets, std/os,
-    std/parseutils, std/random, std/selectors, std/sets, crunchy, std/strutils,
+    std/parseutils, std/random, std/selectors, std/sets, crunchy,
     std/tables, std/times, webby/httpheaders, webby/queryparams, webby/urls,
     zippy, std/options
+
+from std/strutils import find, cmpIgnoreCase, toLowerAscii
 
 when defined(linux):
   when defined(nimdoc):
@@ -22,11 +24,17 @@ when defined(linux):
   let SOCK_NONBLOCK
     {.importc: "SOCK_NONBLOCK", header: "<sys/socket.h>".}: cint
 
+when defined(windows):
+  from std/winlean import TCP_NODELAY
+elif defined(posix):
+  from std/posix import TCP_NODELAY
+
 import std/locks
 
 export Port, common, httpheaders, queryparams
 
 const
+  whitespace = {' ', '\t'}
   listenBacklogLen = 128
   maxEventsPerSelectLoop = 64
   initialRecvBufLen = (4 * 1024) - 9 # 8 byte cap field + null terminator
@@ -81,6 +89,7 @@ type
     websocketHandler: WebSocketHandler
     logHandler: LogHandler
     maxHeadersLen, maxBodyLen, maxMessageLen: int
+    tcpNoDelay: bool
     rand: Rand
     workerThreads: seq[Thread[Server]]
     serving: Atomic[bool]
@@ -157,13 +166,14 @@ type
     event: WebSocketEvent
     message: Message
 
-proc `$`*(request: Request): string =
+proc `$`*(request: Request): string {.gcsafe.} =
   result = request.httpMethod & " " & request.uri & " "
-  case request.httpVersion:
-  of Http10:
-    result &= "HTTP/1.0"
-  else:
-    result &= "HTTP/1.0"
+  {.gcsafe.}:
+    case request.httpVersion:
+    of Http10:
+      result &= http10
+    else:
+      result &= http11
   result &= " (" & $cast[uint](request) & ")"
 
 proc `$`*(websocket: WebSocket): string =
@@ -174,7 +184,7 @@ proc log(server: Server, level: LogLevel, args: varargs[string]) =
     return
   try:
     server.logHandler(level, args)
-  except:
+  except Exception as e:
     discard # ???
 
 proc headerContainsToken(headers: var HttpHeaders, key, token: string): bool =
@@ -189,10 +199,10 @@ proc headerContainsToken(headers: var HttpHeaders, key, token: string): bool =
         if comma == -1:
           comma = v.len
         var len = comma - first
-        while len > 0 and v[first] in Whitespace:
+        while len > 0 and v[first] in whitespace:
           inc first
           dec len
-        while len > 0 and v[first + len - 1] in Whitespace:
+        while len > 0 and v[first + len - 1] in whitespace:
           dec len
         if len > 0 and len == token.len:
           var matches = true
@@ -231,11 +241,23 @@ proc trigger(
 ) {.raises: [].} =
   try:
     event.trigger()
-  except:
+  except Exception as e:
     let err = osLastError()
     server.log(
       ErrorLevel,
       "Error triggering event ", $err, " ", osErrorMsg(err)
+    )
+
+proc setNoDelay(
+  server: Server,
+  socket: SocketHandle
+) {.raises: [].} =
+  try:
+    socket.setSockOptInt(Protocol.IPPROTO_TCP.int, TCP_NODELAY.int, 1)
+  except Exception as e:
+    server.log(
+      ErrorLevel,
+      "Error setting TCP_NODELAY: ", e.msg
     )
 
 proc send*(
@@ -334,22 +356,22 @@ proc respond*(
       try:
         body = compress(body.cstring, body.len, BestSpeed, dfGzip)
         headers["Content-Encoding"] = "gzip"
-      except:
+      except Exception as e:
         # This should never happen since exceptions are only thrown if
         # the data format is invalid or the level is invalid
         request.server.log(
           DebugLevel,
-          "Unexpected gzip error: " & getCurrentExceptionMsg()
+          "Unexpected gzip error: " & e.msg
         )
     elif request.headers.headerContainsToken("Accept-Encoding", "deflate"):
       try:
         body = compress(body.cstring, body.len, BestSpeed, dfDeflate)
         headers["Content-Encoding"] = "deflate"
-      except:
+      except Exception as e:
         # See gzip
         request.server.log(
           DebugLevel,
-          "Unexpected deflate error: " & getCurrentExceptionMsg()
+          "Unexpected deflate error: " & e.msg
         )
     else:
       discard
@@ -451,8 +473,7 @@ proc workerProc(server: Server) {.raises: [].} =
     if task.request != nil:
       try:
         server.handler(task.request)
-      except:
-        let e = getCurrentException()
+      except Exception as e:
         server.log(
           ErrorLevel,
           "Handler exception: " & e.msg & " " & e.getStackTrace()
@@ -493,9 +514,11 @@ proc workerProc(server: Server) {.raises: [].} =
             update.get.event,
             move update.get.message
           )
-        except:
-          let e = getCurrentException()
-          server.log(ErrorLevel, e.msg & "\n" & e.getStackTrace())
+        except Exception as e:
+          server.log(
+            ErrorLevel,
+            "WebSocket exception: " & e.msg & " " & e.getStackTrace()
+          )
 
         if update.get.event == CloseEvent:
           break
@@ -798,11 +821,11 @@ proc afterRecvHttp(
         lineEnd = headersEnd
 
       var lineLen = lineEnd - lineStart
-      while lineLen > 0 and dataEntry.recvBuf[lineStart] in Whitespace:
+      while lineLen > 0 and dataEntry.recvBuf[lineStart] in whitespace:
         inc lineStart
         dec lineLen
       while lineLen > 0 and
-        dataEntry.recvBuf[lineStart + lineLen - 1] in Whitespace:
+        dataEntry.recvBuf[lineStart + lineLen - 1] in whitespace:
         dec lineLen
 
       if lineNum == 0: # This is the request line
@@ -828,7 +851,7 @@ proc afterRecvHttp(
           var url = parseUrl(dataEntry.requestState.uri)
           dataEntry.requestState.path = move url.path
           dataEntry.requestState.queryParams = move url.query
-        except:
+        except Exception as e:
           server.log(
             DebugLevel,
             "Dropped connection, invalid request URI: " &
@@ -877,19 +900,21 @@ proc afterRecvHttp(
             rightLen = lineStart + lineLen - rightStart
 
           while leftLen > 0 and
-            dataEntry.recvBuf[leftStart] in Whitespace:
+            dataEntry.recvBuf[leftStart] in whitespace:
             inc leftStart
             dec leftLen
           while leftLen > 0 and
-            dataEntry.recvBuf[leftStart + leftLen - 1] in Whitespace:
+            dataEntry.recvBuf[leftStart + leftLen - 1] in whitespace:
             dec leftLen
           while rightLen > 0 and
-            dataEntry.recvBuf[rightStart] in Whitespace:
+            dataEntry.recvBuf[rightStart] in whitespace:
             inc rightStart
             dec rightLen
           while leftLen > 0 and
-            dataEntry.recvBuf[rightStart + rightLen - 1] in Whitespace:
+            dataEntry.recvBuf[rightStart + rightLen - 1] in whitespace:
             dec rightLen
+
+          # TODO: Headers must not contain control characters (0-31, 127)
 
           dataEntry.requestState.headers.add((
             dataEntry.recvBuf[leftStart ..< leftStart + leftLen],
@@ -916,7 +941,7 @@ proc afterRecvHttp(
           return true # Close the connection
         try:
           dataEntry.requestState.contentLength = strictParseInt(v)
-        except:
+        except Exception as e:
           return true # Parsing Content-Length failed, close the connection
       elif cmpIgnoreCase(k, "Transfer-Encoding") == 0:
         if foundTransferEncoding:
@@ -977,7 +1002,7 @@ proc afterRecvHttp(
       try:
         chunkLen =
           strictParseHex(dataEntry.recvBuf.toOpenArray(0, chunkLenEnd - 1))
-      except:
+      except Exception as e:
         return true # Parsing chunk length failed, close the connection
 
       if dataEntry.requestState.contentLength + chunkLen > server.maxBodyLen:
@@ -1093,7 +1118,7 @@ proc destroy(server: Server, joinThreads: bool) {.raises: [].} =
   if server.selector != nil:
     try:
       server.selector.close()
-    except:
+    except Exception as e:
       discard # Ignore
   if server.socket.int != 0:
     server.socket.close()
@@ -1109,15 +1134,15 @@ proc destroy(server: Server, joinThreads: bool) {.raises: [].} =
     deinitLock(server.websocketQueuesLock)
     try:
       server.responseQueued.close()
-    except:
+    except Exception as e:
       discard # Ignore
     try:
       server.sendQueued.close()
-    except:
+    except Exception as e:
       discard # Ignore
     try:
       server.shutdown.close()
-    except:
+    except Exception as e:
       discard # Ignore
     `=destroy`(server[])
     deallocShared(server)
@@ -1269,7 +1294,7 @@ proc loopForever(server: Server) {.raises: [OSError, IOSelectorsException].} =
                 sockAddrStr =
                   try:
                     getAddrString(sockAddr.addr)
-                  except:
+                  except Exception as e:
                     ""
               (socket, sockAddrStr)
             else:
@@ -1281,6 +1306,9 @@ proc loopForever(server: Server) {.raises: [OSError, IOSelectorsException].} =
           when not defined(linux):
             # Not needed on linux where we can use SOCK_NONBLOCK
             clientSocket.setBlocking(false)
+
+          if server.tcpNoDelay:
+            server.setNoDelay(clientSocket)
 
           server.clientSockets.incl(clientSocket)
 
@@ -1360,7 +1388,7 @@ proc loopForever(server: Server) {.raises: [OSError, IOSelectorsException].} =
       let dataEntry = server.selector.getData(clientSocket)
       try:
         server.selector.unregister(clientSocket)
-      except:
+      except Exception as e:
         # Leaks DataEntry for this socket
         server.log(DebugLevel, "Error unregistering client socket")
       finally:
@@ -1432,7 +1460,7 @@ proc serve*(
 
     let dataEntry = DataEntry(kind: ServerSocketEntry)
     server.selector.registerHandle2(server.socket, {Read}, dataEntry)
-  except:
+  except Exception as e:
     server.destroy(true)
     raise currentExceptionAsMummyError()
 
@@ -1440,8 +1468,7 @@ proc serve*(
 
   try:
     server.loopForever()
-  except:
-    let e = getCurrentException()
+  except Exception as e:
     server.log(ErrorLevel, e.msg & "\n" & e.getStackTrace())
     server.destroy(false)
     raise currentExceptionAsMummyError()
@@ -1453,7 +1480,8 @@ proc newServer*(
   workerThreads = max(countProcessors() * 10, 1),
   maxHeadersLen = 8 * 1024, # 8 KB
   maxBodyLen = 1024 * 1024, # 1 MB
-  maxMessageLen = 64 * 1024 # 64 KB
+  maxMessageLen = 64 * 1024, # 64 KB
+  tcpNoDelay = true
 ): Server {.raises: [MummyError].} =
   ## Creates a new HTTP server. The request handler will be called for incoming
   ## HTTP requests. The WebSocket handler will be called for WebSocket events.
@@ -1476,6 +1504,7 @@ proc newServer*(
   result.maxHeadersLen = maxHeadersLen
   result.maxBodyLen = maxBodyLen
   result.maxMessageLen = maxMessageLen
+  result.tcpNoDelay = tcpNoDelay
   result.rand = initRand()
 
   result.workerThreads.setLen(workerThreads)
@@ -1508,7 +1537,7 @@ proc newServer*(
 
     for i in 0 ..< workerThreads:
       createThread(result.workerThreads[i], workerProc, result)
-  except:
+  except Exception as e:
     result.destroy(true)
     raise currentExceptionAsMummyError()
 
