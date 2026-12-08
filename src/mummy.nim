@@ -58,6 +58,9 @@ type
     clientSocket: SocketHandle
     clientId: uint64
     responded: bool
+    streaming: bool
+    streamChunked: bool
+    streamCloseConnection: bool
 
   Request* = ptr RequestObj
 
@@ -158,7 +161,7 @@ type
   OutgoingBuffer {.acyclic.} = ref object
     clientSocket: SocketHandle
     clientId: uint64
-    closeConnection, isWebSocketUpgrade, isCloseFrame: bool
+    closeConnection, isWebSocketUpgrade, isCloseFrame, isStreamChunk: bool
     buffer1, buffer2: string
     bytesSent: int
 
@@ -311,6 +314,128 @@ proc close*(websocket: WebSocket) {.raises: [], gcsafe.} =
   if queueWasEmpty:
     websocket.server.trigger(websocket.server.sendQueued)
 
+proc enqueueResponse(
+  server: Server,
+  encodedResponse: sink OutgoingBuffer
+) {.raises: [], gcsafe.} =
+  ## Push an OutgoingBuffer onto the server response queue and wake the IO loop.
+  var queueWasEmpty: bool
+  withLock server.responseQueueLock:
+    queueWasEmpty = server.responseQueue.len == 0
+    server.responseQueue.addLast(move encodedResponse)
+
+  if queueWasEmpty:
+    server.trigger(server.responseQueued)
+
+proc formatChunkSizeHex(n: int): string {.raises: [].} =
+  ## Encode an HTTP/1.1 chunk length prefix as lowercase hex followed by CRLF.
+  const hexDigits = "0123456789abcdef"
+  var v = n
+  var buf: array[16, char]
+  var idx = 0
+  while v > 0:
+    buf[idx] = hexDigits[v and 0xF]
+    v = v shr 4
+    inc idx
+  if idx == 0:
+    return "0\r\n"
+  result = newString(idx + 2)
+  for i in 0 ..< idx:
+    result[i] = buf[idx - 1 - i]
+  result[idx] = '\r'
+  result[idx + 1] = '\n'
+
+proc startStream*(
+  request: Request,
+  statusCode: int,
+  headers: sink HttpHeaders = emptyHttpHeaders()
+) {.raises: [], gcsafe.} =
+  ## Begin a streaming HTTP response using chunked transfer encoding on HTTP/1.1
+  ## (or close-delimited body on HTTP/1.0). Follow with zero or more sendChunk()
+  ## calls and terminate with finishStream().
+  if request.responded:
+    request.server.log(
+      InfoLevel,
+      "Starting stream on a request that has already received a non-1xx response"
+    )
+    return
+
+  let isHttp10 = request.httpVersion == Http10
+  var closeConn = isHttp10
+  if not isHttp10:
+    if request.headers.headerContainsToken("Connection", "close"):
+      closeConn = true
+    elif request.headers.headerContainsToken("Connection", "keep-alive"):
+      closeConn = false
+    if not closeConn:
+      closeConn = headers.headerContainsToken("Connection", "close")
+
+  if closeConn:
+    headers["Connection"] = "close"
+
+  # Remove any Content-Length header since chunked/close-delimited streaming forbids it.
+  var i = 0
+  while i < headers.toBase.len:
+    if cmpIgnoreCase(headers.toBase[i][0], "Content-Length") == 0:
+      headers.toBase.delete(i)
+    else:
+      inc i
+
+  request.streamChunked = not isHttp10
+  request.streamCloseConnection = closeConn
+  if request.streamChunked and
+      not headers.headerContainsToken("Transfer-Encoding", "chunked"):
+    headers["Transfer-Encoding"] = "chunked"
+
+  request.responded = true
+  request.streaming = true
+
+  var encodedHeaders = OutgoingBuffer()
+  encodedHeaders.clientSocket = request.clientSocket
+  encodedHeaders.clientId = request.clientId
+  encodedHeaders.isStreamChunk = true
+  encodedHeaders.buffer1 = encodeHeaders(statusCode, headers)
+
+  request.server.enqueueResponse(move encodedHeaders)
+
+proc sendChunk*(
+  request: Request,
+  data: sink string
+) {.raises: [], gcsafe.} =
+  ## Enqueue a single chunk on an active streaming response started with startStream().
+  if not request.streaming or data.len == 0:
+    return
+
+  var encodedChunk = OutgoingBuffer()
+  encodedChunk.clientSocket = request.clientSocket
+  encodedChunk.clientId = request.clientId
+  encodedChunk.isStreamChunk = true
+  if request.streamChunked:
+    encodedChunk.buffer1 = formatChunkSizeHex(data.len)
+    encodedChunk.buffer2 = move data
+    encodedChunk.buffer2.add("\r\n")
+  else:
+    encodedChunk.buffer1 = move data
+
+  request.server.enqueueResponse(move encodedChunk)
+
+proc finishStream*(request: Request) {.raises: [], gcsafe.} =
+  ## Finalize an active streaming response (sending the terminating 0-length chunk on HTTP/1.1).
+  if not request.streaming:
+    return
+
+  request.streaming = false
+
+  var encodedEnd = OutgoingBuffer()
+  encodedEnd.clientSocket = request.clientSocket
+  encodedEnd.clientId = request.clientId
+  encodedEnd.isStreamChunk = false
+  encodedEnd.closeConnection = request.streamCloseConnection
+  if request.streamChunked:
+    encodedEnd.buffer1 = "0\r\n\r\n"
+
+  request.server.enqueueResponse(move encodedEnd)
+
 proc respond*(
   request: Request,
   statusCode: int,
@@ -405,13 +530,7 @@ proc respond*(
     # Mark if this request has received a non-informational (1xx) response
     request.responded = true
 
-  var queueWasEmpty: bool
-  withLock request.server.responseQueueLock:
-    queueWasEmpty = request.server.responseQueue.len == 0
-    request.server.responseQueue.addLast(move encodedResponse)
-
-  if queueWasEmpty:
-    request.server.trigger(request.server.responseQueued)
+  request.server.enqueueResponse(move encodedResponse)
 
 proc upgradeToWebSocket*(
   request: Request
@@ -480,6 +599,8 @@ proc workerProc(server: Server) {.raises: [].} =
         )
         if not task.request.responded:
           task.request.respond(500)
+      if task.request.streaming:
+        task.request.finishStream()
       `=destroy`(task.request[])
       deallocShared(task.request)
     else: # WebSocket
@@ -1195,14 +1316,25 @@ proc loopForever(server: Server) {.raises: [OSError, IOSelectorsException].} =
           let clientDataEntry =
             server.selector.getData(encodedResponse.clientSocket)
           if encodedResponse.clientId == clientDataEntry.clientId:
-            clientDataEntry.outgoingBuffers.addLast(encodedResponse)
-            server.selector.updateHandle2(
-              encodedResponse.clientSocket,
-              {Read, Write}
-            )
+            if encodedResponse.buffer1.len == 0 and encodedResponse.buffer2.len == 0:
+              if not encodedResponse.isStreamChunk:
+                clientDataEntry.requestCounter =
+                  max(clientDataEntry.requestCounter - 1, 0)
+              if encodedResponse.closeConnection:
+                if clientDataEntry.outgoingBuffers.len == 0:
+                  needClosing.incl(encodedResponse.clientSocket)
+                else:
+                  clientDataEntry.outgoingBuffers.peekLast().closeConnection = true
+            else:
+              clientDataEntry.outgoingBuffers.addLast(encodedResponse)
+              server.selector.updateHandle2(
+                encodedResponse.clientSocket,
+                {Read, Write}
+              )
 
-            clientDataEntry.requestCounter =
-              max(clientDataEntry.requestCounter - 1, 0)
+              if not encodedResponse.isStreamChunk:
+                clientDataEntry.requestCounter =
+                  max(clientDataEntry.requestCounter - 1, 0)
 
             if encodedResponse.isWebSocketUpgrade:
               clientDataEntry.upgradedToWebSocket = true
@@ -1546,6 +1678,10 @@ proc responded*(request: Request): bool =
   ## Informational responses (1xx status codes) do not mark a request responded.
   # This is only safe to call on the request handler thread right now, improve?
   request.responded
+
+proc streaming*(request: Request): bool =
+  ## Check if this request currently has an open streaming response.
+  request.streaming
 
 proc waitUntilReady*(server: Server, timeout: float = 10) =
   ## This proc blocks until the server is ready to receive requests or
