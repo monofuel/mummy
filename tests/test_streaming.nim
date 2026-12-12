@@ -1,9 +1,12 @@
 import
-  std/[nativesockets, net, os, strutils, times],
+  std/[atomics, nativesockets, net, os, strutils, times],
   mummy
 
 const
   TestPort = 18089
+
+var disconnectChunksSent: Atomic[int]
+var disconnectAbortedMs: Atomic[int]
 
 proc handler(request: Request) =
   ## Serve streaming and ping test endpoints.
@@ -16,13 +19,28 @@ proc handler(request: Request) =
     request.startStream(200, headers)
     doAssert request.responded
     doAssert request.streaming
-    request.sendChunk("data: first\n\n")
+    doAssert request.isConnected()
+    doAssert request.sendChunk("data: first\n\n")
     sleep(220)
-    request.sendChunk("data: second\n\n")
+    doAssert request.sendChunk("data: second\n\n")
     sleep(220)
-    request.sendChunk("data: third\n\n")
+    doAssert request.sendChunk("data: third\n\n")
     request.finishStream()
     doAssert not request.streaming
+  of "/disconnect":
+    var headers: mummy.HttpHeaders
+    headers["Content-Type"] = "text/event-stream"
+    request.startStream(200, headers)
+    let t0 = epochTime()
+    var sent = 0
+    for i in 0 ..< 200:
+      if not request.sendChunk("data: tick " & $i & "\n\n"):
+        break
+      inc sent
+      sleep(15)
+    disconnectChunksSent.store(sent, moRelease)
+    disconnectAbortedMs.store(int((epochTime() - t0) * 1000.0), moRelease)
+    request.finishStream()
   of "/autofinish":
     var headers: mummy.HttpHeaders
     headers["Content-Type"] = "text/plain"
@@ -127,6 +145,23 @@ proc requesterProc() =
     doAssert "transfer-encoding" notin headersPart
     doAssert "content-length" notin headersPart
     doAssert bodyPart == "hello world"
+
+  # 4. Mid-stream client disconnect flips isConnected()/sendChunk() to false immediately.
+  block:
+    disconnectChunksSent.store(-1, moRelease)
+    disconnectAbortedMs.store(-1, moRelease)
+    let sock = newSocket()
+    sock.connect("127.0.0.1", Port(TestPort))
+    sock.send("GET /disconnect HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+    discard readUntil(sock, "data: tick 0\n\n")
+    sock.close()
+    let waitStart = epochTime()
+    while disconnectAbortedMs.load(moAcquire) < 0 and (epochTime() - waitStart) < 2.0:
+      sleep(10)
+    let sent = disconnectChunksSent.load(moAcquire)
+    let elapsedMs = disconnectAbortedMs.load(moAcquire)
+    doAssert sent >= 1 and sent < 20, "handler failed to abort quickly on disconnect: sent=" & $sent
+    doAssert elapsedMs >= 0 and elapsedMs < 500, "handler abort took too long: " & $elapsedMs & "ms"
 
   server.close()
 

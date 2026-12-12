@@ -108,6 +108,8 @@ type
     responseQueueLock: Lock
     sendQueue: Deque[OutgoingBuffer]
     sendQueueLock: Lock
+    activeClientIds: HashSet[uint64]
+    activeClientsLock: Lock
     websocketClaimed: Table[WebSocket, bool]
     websocketQueues: Table[WebSocket, Deque[WebSocketUpdate]]
     websocketQueuesLock: Lock
@@ -398,13 +400,25 @@ proc startStream*(
 
   request.server.enqueueResponse(move encodedHeaders)
 
+proc isConnected*(request: Request): bool {.raises: [], gcsafe.} =
+  ## Return true while the client TCP connection for this request is still open.
+  if request == nil or request.server == nil:
+    return false
+  withLock request.server.activeClientsLock:
+    result = request.clientId in request.server.activeClientIds
+
 proc sendChunk*(
   request: Request,
   data: sink string
-) {.raises: [], gcsafe.} =
+): bool {.discardable, raises: [], gcsafe.} =
   ## Enqueue a single chunk on an active streaming response started with startStream().
-  if not request.streaming or data.len == 0:
-    return
+  ## Returns false immediately if the client connection has disconnected or streaming is inactive.
+  if not request.streaming:
+    return false
+  if not request.isConnected():
+    return false
+  if data.len == 0:
+    return true
 
   var encodedChunk = OutgoingBuffer()
   encodedChunk.clientSocket = request.clientSocket
@@ -418,6 +432,7 @@ proc sendChunk*(
     encodedChunk.buffer1 = move data
 
   request.server.enqueueResponse(move encodedChunk)
+  return true
 
 proc finishStream*(request: Request) {.raises: [], gcsafe.} =
   ## Finalize an active streaming response (sending the terminating 0-length chunk on HTTP/1.1).
@@ -425,6 +440,8 @@ proc finishStream*(request: Request) {.raises: [], gcsafe.} =
     return
 
   request.streaming = false
+  if not request.isConnected():
+    return
 
   var encodedEnd = OutgoingBuffer()
   encodedEnd.clientSocket = request.clientSocket
@@ -1245,6 +1262,8 @@ proc destroy(server: Server, joinThreads: bool) {.raises: [].} =
     server.socket.close()
   for clientSocket in server.clientSockets:
     clientSocket.close()
+  withLock server.activeClientsLock:
+    server.activeClientIds.clear()
   broadcast(server.taskQueueCond)
   if joinThreads:
     joinThreads(server.workerThreads)
@@ -1252,6 +1271,7 @@ proc destroy(server: Server, joinThreads: bool) {.raises: [].} =
     deinitCond(server.taskQueueCond)
     deinitLock(server.responseQueueLock)
     deinitLock(server.sendQueueLock)
+    deinitLock(server.activeClientsLock)
     deinitLock(server.websocketQueuesLock)
     try:
       server.responseQueued.close()
@@ -1446,6 +1466,8 @@ proc loopForever(server: Server) {.raises: [OSError, IOSelectorsException].} =
 
           let dataEntry = DataEntry(kind: ClientSocketEntry)
           dataEntry.clientId = server.rand.next()
+          withLock server.activeClientsLock:
+            server.activeClientIds.incl(dataEntry.clientId)
           dataEntry.remoteAddress = remoteAddress
           dataEntry.recvBuf.setLen(initialRecvBufLen)
           server.selector.registerHandle2(clientSocket, {Read}, dataEntry)
@@ -1526,6 +1548,8 @@ proc loopForever(server: Server) {.raises: [OSError, IOSelectorsException].} =
       finally:
         clientSocket.close()
         server.clientSockets.excl(clientSocket)
+        withLock server.activeClientsLock:
+          server.activeClientIds.excl(dataEntry.clientId)
       if dataEntry.upgradedToWebSocket:
         let websocket = WebSocket(
           server: server,
@@ -1665,6 +1689,7 @@ proc newServer*(
     initCond(result.taskQueueCond)
     initLock(result.responseQueueLock)
     initLock(result.sendQueueLock)
+    initLock(result.activeClientsLock)
     initLock(result.websocketQueuesLock)
 
     for i in 0 ..< workerThreads:
